@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Share preview film</title>
+<!--
+  Share preview film for the home page (public/og/camino.mp4 + camino.jpg).
+  The hero's pixel Obradoiro facade at poster scale: pilgrims walk in from
+  both sides and step inside; the windows go dark from the crosses down,
+  then light again from the door up and hold lit into the loop point.
+
+  Pure function of time: window.seek(t) draws second t. Nothing runs on its
+  own. Render with: node tools/og/render.mjs
+  Bitmap, palette and topo field are copied from src/components/HeroCathedral.tsx
+  and src/components/TopoBackground.tsx.
+-->
+<style>
+  html, body { margin: 0; background: #FAFAF9; }
+  #stage { position: relative; width: 1200px; height: 630px; overflow: hidden; background: #FAFAF9; }
+  #topo, #px { position: absolute; inset: 0; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <svg id="topo" width="1200" height="630" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice"></svg>
+  <canvas id="px" width="1200" height="630"></canvas>
+</div>
+<script>
+const W = 1200, H = 630, DUR = 8;
+
+/* ── Topo contours (same field as TopoBackground) ──────────────────────── */
+(function topo() {
+  const NOISE_SCALE = 3.3, LEVELS = 14, OCT = 4, SM = 0.25, VB_W = 1600, VB_H = 1000, GW = 100, GH = 62;
+  const hashInt = (x, y) => { let h = (x * 374761393 + y * 668265263 + 1013904223) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); return h ^ (h >>> 16); };
+  function noise2d(x, y) {
+    const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+    const sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+    const v = (a, b) => (hashInt(a, b) & 0xffff) / 0xffff;
+    const a = v(ix, iy) + (v(ix + 1, iy) - v(ix, iy)) * sx;
+    const b = v(ix, iy + 1) + (v(ix + 1, iy + 1) - v(ix, iy + 1)) * sx;
+    return a + (b - a) * sy;
+  }
+  function fbm(x, y) { let val = 0, amp = 1, f = 1, m = 0; for (let i = 0; i < OCT; i++) { val += noise2d(x * f, y * f) * amp; m += amp; amp *= 0.5; f *= 2; } return val / m; }
+  const field = [];
+  for (let j = 0; j <= GH; j++) { const r = []; for (let i = 0; i <= GW; i++) r.push(fbm((i / GW) * NOISE_SCALE, (j / GH) * NOISE_SCALE)); field.push(r); }
+  const cw = VB_W / GW, ch = VB_H / GH;
+  let mn = Infinity, mx = -Infinity; for (const r of field) for (const v of r) { mn = Math.min(mn, v); mx = Math.max(mx, v); }
+  const margin = (mx - mn) * 0.05, paths = [];
+  for (let L = 1; L <= LEVELS; L++) {
+    const th = mn + margin + ((mx - mn - 2 * margin) * L) / (LEVELS + 1), segs = [];
+    for (let j = 0; j < GH; j++) for (let i = 0; i < GW; i++) {
+      const bl = field[j][i], br = field[j][i + 1], tr = field[j + 1][i + 1], tl = field[j + 1][i];
+      const c = (bl >= th ? 1 : 0) | (br >= th ? 2 : 0) | (tr >= th ? 4 : 0) | (tl >= th ? 8 : 0);
+      if (c === 0 || c === 15) continue;
+      const t = (a, b) => { const d = b - a; return Math.abs(d) < 1e-8 ? 0.5 : (th - a) / d; };
+      const x0 = i * cw, y0 = j * ch;
+      const B = [x0 + t(bl, br) * cw, y0], R = [x0 + cw, y0 + t(br, tr) * ch], T = [x0 + t(tl, tr) * cw, y0 + ch], Lf = [x0, y0 + t(bl, tl) * ch];
+      const ctr = (bl + br + tr + tl) / 4;
+      switch (c) {
+        case 1: case 14: segs.push([Lf, B]); break;
+        case 2: case 13: segs.push([B, R]); break;
+        case 3: case 12: segs.push([Lf, R]); break;
+        case 4: case 11: segs.push([R, T]); break;
+        case 6: case 9: segs.push([B, T]); break;
+        case 7: case 8: segs.push([Lf, T]); break;
+        case 5: if (ctr >= th) { segs.push([Lf, T]); segs.push([B, R]); } else { segs.push([Lf, B]); segs.push([R, T]); } break;
+        case 10: if (ctr >= th) { segs.push([Lf, B]); segs.push([R, T]); } else { segs.push([Lf, T]); segs.push([B, R]); } break;
+      }
+    }
+    // chain
+    const key = p => `${(p[0] / 0.01) | 0},${(p[1] / 0.01) | 0}`, adj = new Map();
+    segs.forEach((s, i) => s.forEach(p => { const k = key(p); (adj.get(k) || adj.set(k, []).get(k)).push(i); }));
+    const used = new Set();
+    for (let s0 = 0; s0 < segs.length; s0++) {
+      if (used.has(s0)) continue; used.add(s0);
+      const chain = [segs[s0][0], segs[s0][1]];
+      for (const end of ['tail', 'head']) {
+        let ext = true;
+        while (ext) {
+          ext = false;
+          const p = end === 'tail' ? chain[chain.length - 1] : chain[0], k = key(p);
+          for (const ni of adj.get(k) || []) {
+            if (used.has(ni)) continue;
+            const s = segs[ni], nx = key(s[0]) === k ? s[1] : key(s[1]) === k ? s[0] : null;
+            if (!nx) continue;
+            end === 'tail' ? chain.push(nx) : chain.unshift(nx); used.add(ni); ext = true; break;
+          }
+        }
+      }
+      if (chain.length < 3) continue;
+      const d = [`M${chain[0][0].toFixed(1)},${chain[0][1].toFixed(1)}`];
+      for (let i = 0; i < chain.length - 1; i++) {
+        const p0 = chain[Math.max(i - 1, 0)], p1 = chain[i], p2 = chain[i + 1], p3 = chain[Math.min(i + 2, chain.length - 1)];
+        d.push(`C${(p1[0] + (p2[0] - p0[0]) * SM).toFixed(1)},${(p1[1] + (p2[1] - p0[1]) * SM).toFixed(1)} ${(p2[0] - (p3[0] - p1[0]) * SM).toFixed(1)},${(p2[1] - (p3[1] - p1[1]) * SM).toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`);
+      }
+      paths.push(d.join(' '));
+    }
+  }
+  document.getElementById('topo').innerHTML =
+    `<g opacity="0.05" fill="none" stroke="#1C1917" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${paths.map(d => `<path d="${d}"/>`).join('')}</g>`;
+})();
+
+/* ── Facade bitmap (HeroCathedral) ─────────────────────────────────────── */
+const LEFT_HALF = [
+  '....T..........',
+  '....#..........',
+  '...###........T',
+  '...###........#',
+  '...#o#.......##',
+  '...###......###',
+  '...#o#.....####',
+  '...###.....#ooo',
+  '...############',
+  '...#o#o#o#o#o#o',
+  '...############',
+  '...#o#o#o#o#o#o',
+  '...############',
+  '..#############',
+  '..##########DDD',
+  '.##############',
+  '###############',
+];
+const CM = { '.': 0, '#': 1, 'o': 2, 'T': 3, 'D': 4 };
+const BITMAP = LEFT_HALF.map(r => { const l = r.split('').map(c => CM[c]); const f = []; for (let c = 0; c <= 28; c++) f.push(l[c <= 14 ? c : 28 - c]); return f; });
+const CAT_COLS = 29, CAT_ROWS = 17;
+
+const STONE = '#4A453E', WINDOW = '#C25A2B', DOOR = '#332E28', GROUND = '#CBB9A3', STAR_C = '#B79A82';
+const HEAD = '#C25A2B', BODY = '#3F3A33', PACK = '#5C554B';
+
+/* ── Grid at poster scale ──────────────────────────────────────────────── */
+const CELL = 22, GAP = Math.max(1, Math.round(CELL * 0.18)), DOT = CELL - GAP;
+const COLS = Math.floor(W / CELL);                 // 54
+const ROWS = Math.floor(H / CELL);                 // 28
+const OX = Math.floor((W - COLS * CELL) / 2) + Math.floor(GAP / 2);
+const OY = Math.floor((H - ROWS * CELL) / 2) + Math.floor(GAP / 2);
+const CAT_TOP = 6;                                 // first facade row
+const FEET = CAT_TOP + CAT_ROWS;                   // first ground row (23)
+const CAT_START = Math.floor((COLS - CAT_COLS) / 2);
+const CAT_END = CAT_START + CAT_COLS;
+
+function mulberry32(seed) { return () => { seed |= 0; seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const clamp = x => Math.max(0, Math.min(1, x));
+const easeOut = x => 1 - Math.pow(1 - clamp(x), 3);
+const easeInOut = x => { x = clamp(x); return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+const TAU = Math.PI * 2;
+
+/* Stars: same density as the site; each twinkles a whole number of times per loop. */
+const STARS = (() => {
+  const rng = mulberry32(42), out = [];
+  for (let r = 0; r < FEET; r++) for (let c = 0; c < COLS; c++) {
+    const bc = c - CAT_START, br = r - CAT_TOP;
+    if (bc >= 0 && bc < CAT_COLS && br >= 0 && br < CAT_ROWS && BITMAP[br][bc]) continue;
+    if (br >= CAT_ROWS - 4) continue;              // keep the pilgrims' lane clear
+    if (rng() < 0.03) out.push({ c, r, ph: rng() * TAU, k: 1 + Math.floor(rng() * 2) });
+  }
+  return out;
+})();
+
+/* Windows light from the door upward, centre out; the crosses last. */
+const WIN = [];
+(() => {
+  const cells = [];
+  for (let br = 0; br < CAT_ROWS; br++) for (let bc = 0; bc < CAT_COLS; bc++) {
+    const v = BITMAP[br][bc];
+    if (v === 2 || v === 3) cells.push({ br, bc, v });
+  }
+  const rowsDesc = [...new Set(cells.map(w => w.br))].sort((a, b) => b - a);
+  for (const w of cells) {
+    const tier = rowsDesc.indexOf(w.br);
+    w.off = 2.2 + (rowsDesc.length - 1 - tier) * 0.1 + Math.abs(w.bc - 14) * 0.006;   // out: crosses first
+    w.on = 3.6 + tier * 0.34 + Math.abs(w.bc - 14) * 0.012 + (w.v === 3 ? 0.15 : 0);    // on: door up
+    WIN.push(w);
+  }
+})();
+const LIGHT_DUR = 0.3, DIM_DUR = 0.4;
+// Opens lit (the held frame), the lights go out from the crosses down, then come
+// back on from the door up and hold lit into the loop point.
+const litAt = (w, t) => t < w.on ? 1 - easeInOut((t - w.off) / DIM_DUR) : easeOut((t - w.on) / LIGHT_DUR);
+
+function hexMix(a, b, t) {
+  const p = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+  const A = p(a), B = p(b);
+  return `rgb(${A.map((v, i) => Math.round(v + (B[i] - v) * t)).join(',')})`;
+}
+const EMBER = '#5A463A';                           // a window with no light behind it
+
+/* Pilgrims: the site's 3x3 sprites, stepping a whole cell at a time, walking in
+   from the frame edge and through the facade. One lap = one loop. */
+function sprite(rows, mirror) {
+  const out = [], h = rows.length, w = rows[0].length;
+  for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
+    const ch = rows[r][mirror ? w - 1 - c : c]; if (ch === '.') continue;
+    out.push({ dc: c, dr: r - (h - 1), color: ch === 'h' ? HEAD : ch === 'b' ? PACK : BODY });
+  }
+  return out;
+}
+const SP = { A_R: sprite(['.h.', 'bs.', 's.s'], false), A_L: sprite(['.h.', 'bs.', 's.s'], true), B_R: sprite(['.h.', 'bs.', '.s.'], false), B_L: sprite(['.h.', 'bs.', '.s.'], true) };
+const LANE = 20;                                   // cells walked per loop
+const STEP_RATE = LANE / DUR;                      // 2.5 cells a second
+const WALKERS = [
+  { side: 'left', off: 0 }, { side: 'left', off: 11 },
+  { side: 'right', off: 5 }, { side: 'right', off: 15 },
+];
+
+/* ── Draw ──────────────────────────────────────────────────────────────── */
+const cv = document.getElementById('px'), ctx = cv.getContext('2d');
+function px(c, r, color, a = 1) { ctx.globalAlpha = a; ctx.fillStyle = color; ctx.fillRect(OX + c * CELL, OY + r * CELL, DOT, DOT); }
+
+window.seek = function (t) {
+  t = ((t % DUR) + DUR) % DUR;
+  ctx.clearRect(0, 0, W, H);
+
+  // Ground
+  for (let r = FEET; r < FEET + 2; r++) for (let c = 0; c < COLS; c++) px(c, r, GROUND);
+
+  // Stars
+  for (const s of STARS) px(s.c, s.r, STAR_C, 0.2 + 0.5 * (0.5 + 0.5 * Math.sin(TAU * s.k * t / DUR + s.ph)));
+
+  // Facade
+  for (let br = 0; br < CAT_ROWS; br++) for (let bc = 0; bc < CAT_COLS; bc++) {
+    const v = BITMAP[br][bc]; if (!v) continue;
+    const c = CAT_START + bc, r = CAT_TOP + br;
+    if (v === 1) px(c, r, STONE);
+    else if (v === 4) px(c, r, DOOR);
+    else {
+      const w = WIN.find(x => x.br === br && x.bc === bc);
+      const lit = litAt(w, t);
+      const breathe = 0.9 + 0.1 * (0.5 + 0.5 * Math.sin(TAU * t / DUR * 2 + bc * 0.7));
+      px(c, r, hexMix(EMBER, WINDOW, lit * breathe));
+    }
+  }
+
+  // Pilgrims
+  for (const p of WALKERS) {
+    const travelled = (STEP_RATE * t + p.off) % LANE;
+    const step = Math.floor(travelled);
+    const frameA = step % 2 === 0;
+    const left = p.side === 'left';
+    const x = left ? CAT_START - LANE + step : CAT_END + LANE - 3 - step;
+    const sp = left ? (frameA ? SP.A_R : SP.B_R) : (frameA ? SP.A_L : SP.B_L);
+    for (const s of sp) {
+      const c = x + s.dc;
+      if (c < 0 || c >= COLS) continue;
+      if (left ? c >= CAT_START : c < CAT_END) continue;   // stepped inside
+      px(c, FEET + s.dr, s.color);              // feet on the top ground row, as on the site
+    }
+  }
+  ctx.globalAlpha = 1;
+};
+
+window.DURATION = DUR;
+window.STILL_AT = 7.2;
+window.seek(0);
+</script>
+</body>
+</html>
